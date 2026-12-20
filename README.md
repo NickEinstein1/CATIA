@@ -98,8 +98,12 @@ Try `/help`, `/run --perils hurricane flood`, or short plain phrases like *tips*
 | ---- | -------- |
 | **Data** | Open-Meteo + NOAA CDO + World Bank + USGS; live-first; mock opt-in for CI/demos |
 | **Risk model** | Probability & severity models (RF, GB, optional MLP); ensemble (`CATIA_USE_ENSEMBLE=1`); model registry |
-| **Simulation** | Multi-peril Monte Carlo; Lognormal, Pareto, Weibull, Gamma, spliced severity; parallel runs; VaR/TVaR, return periods |
-| **Tail & uncertainty** | EVT/GPD; bootstrap confidence intervals; correlation (Gaussian/t/Clayton/Gumbel copulas) |
+| **Simulation** | Exposure × vulnerability Monte Carlo with an indicative TIV derived from socioeconomic data; hazard frequency/severity calibrated from live events and shrunk toward peril priors; Lognormal, Pareto, Weibull, Gamma, spliced severity; parallel runs; VaR/TVaR, return periods |
+| **Tail & uncertainty** | EVT/GPD (Grimshaw profile-likelihood MLE with PWM/MoM starts); BCa bootstrap confidence intervals; correlation (Gaussian/t/Clayton/Gumbel copulas) |
+| **Reproducibility** | Seeded per-instance RNG streams (`SeedSequence.spawn`); default seed `42` from `SIMULATION_CONFIG`; identical metrics and CIs for a fixed seed (`--seed`, `random_seed` in run specs) |
+| **Portfolio** | CSV/GeoJSON location upload; AAL/VaR accumulation; one-storm shock and live-event hit with distance-decay hazard footprints; XL reinsurance layers; export pack |
+| **Site viability** | Single-site assessment using DEM and FEMA floodplain data |
+| **Live intelligence** | USGS / NASA EONET / GDACS event feeds with geometry-aware enrichment |
 | **Explainability** | SHAP feature importance (`CATIA_USE_SHAP=1`); written to `outputs/feature_importance.json` |
 | **Mitigation** | Budget-constrained optimization; cost–benefit analysis; priority strategies |
 | **API** | Health/ready; rate limiting; async jobs; request IDs; structured errors |
@@ -111,13 +115,22 @@ Try `/help`, `/run --perils hurricane flood`, or short plain phrases like *tips*
 | Endpoint | Description |
 | -------- | ----------- |
 | `GET /api/v1/health` | Liveness |
-| `GET /api/v1/ready` | Readiness |
+| `GET /api/v1/ready` | Readiness, including a live-climate probe to Open-Meteo |
+| `GET /api/v1/metrics` | Service metrics |
 | `GET /api/v1/perils/` | List perils and config |
 | `POST /api/v1/simulation/run` | Multi-peril Monte Carlo |
 | `POST /api/v1/analysis/run` | Full analysis pipeline |
 | `POST /api/v1/analysis/jobs` | Submit async job; poll `GET .../jobs/{id}` and `.../jobs/{id}/result` |
 | `POST /api/v1/analysis/stress` | Solvency-II-style stress scenarios (baseline or quick sim + stressed metrics) |
 | `POST /api/v1/mitigation/optimize` | Mitigation recommendations |
+| `GET /api/v1/live/events`, `/live/events/enriched`, `/live/geojson`, `/live/health` | Live hazard event feeds |
+| `GET /api/v1/live/exposure/regions` | Exposure by region |
+| `POST /api/v1/site/assess`, `GET /api/v1/site/regions/nearest` | Site viability assessment |
+| `POST /api/v1/portfolio/resolve` | Parse and geocode an uploaded portfolio |
+| `POST /api/v1/portfolio/accumulate` | AAL/VaR accumulation across locations |
+| `POST /api/v1/portfolio/one-storm` | One-storm shock with optional footprint and reinsurance layers |
+| `POST /api/v1/portfolio/live-hit` | Apply a live event to the portfolio |
+| `POST /api/v1/portfolio/export` | Export results pack |
 
 ---
 
@@ -146,7 +159,11 @@ CATIA is **live-first**. Analysis and the dashboard pull real sources by default
 | Weather peril history | Extreme days derived from live climate (documented model, not RNG catalogs) |
 | Live Earth desk | USGS / NASA EONET / GDACS event feeds |
 
-Synthetic mock data is **opt-in** only: `catia --mock-data`, `use_mock_data: true` in a run spec, or `CATIA_USE_MOCK_DATA=1`. Live failures do **not** silently invent data unless `CATIA_ALLOW_MOCK_FALLBACK=1` (degraded demos). Reports include `metadata.data_provenance`.
+Synthetic mock data is **opt-in** only: `catia --mock-data`, `use_mock_data: true` in a run spec, or `CATIA_USE_MOCK_DATA=1`. Live failures do **not** silently invent data unless `CATIA_ALLOW_MOCK_FALLBACK=1` (degraded demos). Reports include `metadata.data_provenance`, `metadata.loss_engine`, and `metadata.indicative_tiv`.
+
+Total insured value (TIV) is **indicative**: it is derived from World Bank socioeconomic data, not from a client exposure schedule. Upload a portfolio for location-level results.
+
+ECMWF is not used and is disabled in `config.py`.
 
 ---
 
@@ -224,6 +241,8 @@ Install extras: `pip install -e ".[dev]"` or `pip install -e ".[agent]"`.
 ```bash
 pytest tests/ -v --tb=short
 ```
+
+`tests/test_statistical_validity.py` checks GPD known-tail recovery, copula marginal uniformity and Kendall's tau, and fixed-seed reproducibility. Tests that need live network access are skipped when a source is unavailable.
 
 ---
 
