@@ -27,7 +27,7 @@ from scipy import stats
 from scipy.special import gammaln
 import warnings
 
-from catia.config import LOGGING_CONFIG, PERIL_CONFIG
+from catia.config import LOGGING_CONFIG, PERIL_CONFIG, SIMULATION_CONFIG
 
 logging.basicConfig(level=LOGGING_CONFIG["level"], format=LOGGING_CONFIG["format"])
 logger = logging.getLogger(__name__)
@@ -230,18 +230,18 @@ class ClaytonCopula(CopulaBase):
         logger.info(f"ClaytonCopula initialized: theta={theta}")
 
     def sample(self, n: int, random_state: Optional[int] = None) -> np.ndarray:
-        """Generate samples from Clayton copula."""
+        """Generate samples from Clayton copula (log-space conditional inverse)."""
         rng = np.random.default_rng(random_state)
+        eps = np.finfo(float).eps
+        u1 = rng.uniform(eps, 1.0 - eps, n)
+        w = rng.uniform(eps, 1.0 - eps, n)
 
-        # Use conditional method
-        u1 = rng.uniform(0, 1, n)
-        w = rng.uniform(0, 1, n)
-
-        # Inverse of conditional CDF
-        u2 = ((w ** (-self.theta / (1 + self.theta)) - 1) *
-              u1 ** (-self.theta) + 1) ** (-1 / self.theta)
-
-        return np.column_stack([u1, u2])
+        # u2 = ((w^(-theta/(1+theta)) - 1) * u1^(-theta) + 1)^(-1/theta) in log-space
+        a = -(self.theta / (1.0 + self.theta)) * np.log(w)  # a > 0
+        log_expm1_a = a + np.log(-np.expm1(-a))
+        log_inner = np.logaddexp(log_expm1_a - self.theta * np.log(u1), 0.0)
+        u2 = np.exp(-log_inner / self.theta)
+        return np.clip(np.column_stack([u1, u2]), 1e-15, 1.0 - 1e-15)
 
     @property
     def tail_dependence(self) -> Dict[str, float]:
@@ -272,27 +272,29 @@ class GumbelCopula(CopulaBase):
         logger.info(f"GumbelCopula initialized: theta={theta}")
 
     def sample(self, n: int, random_state: Optional[int] = None) -> np.ndarray:
-        """Generate samples from Gumbel copula using Marshall-Olkin method."""
+        """
+        Generate samples via Marshall-Olkin with a positive stable frailty.
+
+        S has Laplace transform exp(-t^alpha), alpha = 1/theta, drawn with
+        Kanter's representation for V ~ U(0, pi), W ~ Exp(1). Computed via
+        alpha * log(S) so large theta (small alpha) never underflows sin(V)^(1/alpha).
+        """
         rng = np.random.default_rng(random_state)
+        alpha = 1.0 / self.theta
+        e = rng.exponential(1.0, size=(n, self.dim))
+        if alpha >= 1.0 - 1e-12:
+            return np.clip(np.exp(-e), 1e-15, 1.0 - 1e-15)
 
-        # Generate stable random variable with alpha = 1/theta
-        alpha = 1 / self.theta
-
-        # Approximate stable distribution sampling
-        v = rng.uniform(0, np.pi, n)
-        w = rng.exponential(1, n)
-
-        s = (np.sin(alpha * v) / (np.cos(v) ** (1/alpha))) * \
-            (np.cos(v - alpha * v) / w) ** ((1 - alpha) / alpha)
-
-        # Generate uniforms and transform
-        e1 = rng.exponential(1, n)
-        e2 = rng.exponential(1, n)
-
-        u1 = np.exp(-(e1 / s) ** (1 / self.theta))
-        u2 = np.exp(-(e2 / s) ** (1 / self.theta))
-
-        return np.column_stack([u1, u2])
+        eps = 1e-15
+        v = rng.uniform(eps, np.pi - eps, n)
+        w = rng.exponential(1.0, n)
+        alpha_log_s = (
+            alpha * np.log(np.sin(alpha * v))
+            - np.log(np.sin(v))
+            + (1.0 - alpha) * (np.log(np.sin((1.0 - alpha) * v)) - np.log(w))
+        )
+        t = np.exp(alpha * np.log(e) - alpha_log_s[:, np.newaxis])
+        return np.clip(np.exp(-t), 1e-15, 1.0 - 1e-15)
 
     @property
     def tail_dependence(self) -> Dict[str, float]:
@@ -362,14 +364,13 @@ class PerilCorrelationSimulator:
         elif self.copula_type == "t":
             return TCopula(self.corr_matrix, df=4)
         elif self.copula_type == "gumbel" and self.n_perils == 2:
-            # Gumbel only bivariate - use average correlation
-            avg_corr = self.corr_matrix[0, 1]
-            theta = max(1.0, 1 / (1 - abs(avg_corr)))
-            return GumbelCopula(theta)
+            # Pearson rho -> Kendall tau (elliptical relation); Gumbel tau = 1 - 1/theta.
+            tau = float(np.clip(2.0 / np.pi * np.arcsin(self.corr_matrix[0, 1]), 0.0, 0.95))
+            return GumbelCopula(1.0 / (1.0 - tau))
         elif self.copula_type == "clayton" and self.n_perils == 2:
-            avg_corr = self.corr_matrix[0, 1]
-            theta = max(0.1, 2 * avg_corr / (1 - avg_corr)) if avg_corr < 1 else 10
-            return ClaytonCopula(theta)
+            # Clayton tau = theta / (theta + 2).
+            tau = float(np.clip(2.0 / np.pi * np.arcsin(self.corr_matrix[0, 1]), 0.0, 0.95))
+            return ClaytonCopula(max(0.1, 2.0 * tau / (1.0 - tau)))
         else:
             # Default to t-copula for multivariate
             logger.warning(f"Using t-copula (requested {self.copula_type} not available for {self.n_perils}D)")
@@ -487,6 +488,8 @@ def simulate_correlated_perils(perils: List[str],
                 'distribution': 'lognormal'
             }
 
+    if random_state is None:
+        random_state = SIMULATION_CONFIG.get("random_seed")
     simulator = PerilCorrelationSimulator(perils, copula_type)
     losses = simulator.simulate_correlated_losses(
         n_simulations, marginal_params, random_state)

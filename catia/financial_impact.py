@@ -78,7 +78,8 @@ def _spliced_threshold_from_config(severity_params: Dict) -> float:
 class FinancialImpactSimulator:
     """Actuarial catastrophe modeling with Monte Carlo simulations."""
     
-    def __init__(self, event_frequency: float, severity_params: Dict):
+    def __init__(self, event_frequency: float, severity_params: Dict,
+                 random_seed=None):
         """
         Initialize simulator.
         
@@ -90,13 +91,59 @@ class FinancialImpactSimulator:
                 - Weibull: {'c': shape, 'scale': scale}
                 - Gamma: {'a': shape, 'scale': scale}
                 - Spliced: {'body_mu', 'body_sigma', 'tail_shape', 'tail_scale', 'threshold'} or from config
+            random_seed: int or ``np.random.SeedSequence``; defaults to
+                ``SIMULATION_CONFIG['random_seed']``. Each instance owns its stream.
         """
         self.event_frequency = event_frequency
         self.severity_params = severity_params
         self.severity_dist = SIMULATION_CONFIG.get("severity_distribution", "Lognormal")
-        self.random_seed = SIMULATION_CONFIG["random_seed"]
-        np.random.seed(self.random_seed)
+        self.random_seed = SIMULATION_CONFIG["random_seed"] if random_seed is None else random_seed
+        self.rng = np.random.default_rng(self.random_seed)
         logger.info(f"FinancialImpactSimulator initialized (frequency={event_frequency})")
+
+    def severity_ppf(self, u: np.ndarray) -> np.ndarray:
+        """Inverse CDF of the configured severity (used for copula-driven draws)."""
+        u = np.clip(np.asarray(u, dtype=float), 1e-12, 1.0 - 1e-12)
+        p = self.severity_params
+        if self.severity_dist == "Lognormal":
+            return lognorm.ppf(u, s=p["sigma"], scale=np.exp(p["mu"]))
+        if self.severity_dist == "Pareto":
+            return pareto.ppf(u, p["shape"], scale=p["scale"])
+        if self.severity_dist == "Weibull":
+            return weibull_min.ppf(u, c=p["c"], scale=p["scale"])
+        if self.severity_dist == "Gamma":
+            return gamma.ppf(u, a=p["a"], scale=p["scale"])
+        if self.severity_dist == "Spliced":
+            threshold = p.get("threshold")
+            if threshold is None:
+                threshold = _spliced_threshold_from_config(p)
+            body_s = p.get("body_sigma", p.get("sigma", 2))
+            body_scale = np.exp(p.get("body_mu", p.get("mu", 15)))
+            p_body = float(lognorm.cdf(threshold, s=body_s, scale=body_scale))
+            out = np.empty_like(u)
+            body = u <= p_body
+            if p_body > 0:
+                out[body] = lognorm.ppf(
+                    np.clip(u[body] / p_body, 1e-12, 1 - 1e-12), s=body_s, scale=body_scale
+                )
+            tail_u = (u[~body] - p_body) / max(1.0 - p_body, 1e-12)
+            out[~body] = pareto.ppf(
+                np.clip(tail_u, 1e-12, 1 - 1e-12), p.get("tail_shape", 2.0), scale=threshold
+            )
+            return out
+        raise ValueError(f"Unknown severity distribution: {self.severity_dist}")
+
+    def _aggregate_from_counts(self, counts: np.ndarray, rng: np.random.Generator) -> np.ndarray:
+        """Sum ``counts[i]`` iid severities into slot i (vectorized compound draw)."""
+        counts = np.asarray(counts, dtype=np.int64)
+        total = int(counts.sum())
+        out = np.zeros(counts.size)
+        if total == 0:
+            return out
+        severities = self._sample_severity(total, rng=rng)
+        owner = np.repeat(np.arange(counts.size), counts)
+        np.add.at(out, owner, severities)
+        return out
 
     def _sample_severity(self, size: int, rng=None) -> np.ndarray:
         """Sample severity losses from the configured distribution."""
@@ -156,40 +203,25 @@ class FinancialImpactSimulator:
             out[U > p_body] = pareto.rvs(tail_shape, scale=threshold, size=n_tail, **kw)
         return out
     
-    def simulate_annual_losses(self, num_years: int = 1) -> np.ndarray:
+    def simulate_annual_losses(self, num_years: int = 1,
+                               rng: Optional[np.random.Generator] = None) -> np.ndarray:
         """
-        Simulate annual aggregate losses.
+        Simulate annual aggregate losses (compound Poisson).
         
         Args:
             num_years: Number of years to simulate
+            rng: Generator to draw from; defaults to this instance's seeded stream
         
         Returns:
             Array of annual aggregate losses
         """
-        annual_losses = np.zeros(num_years)
-        
-        for year in range(num_years):
-            # Simulate number of events (Poisson)
-            num_events = poisson.rvs(self.event_frequency)
-            
-            # Simulate loss for each event
-            if num_events > 0:
-                losses = self._sample_severity(num_events, rng=np.random)
-                
-                annual_losses[year] = losses.sum()
-        
-        return annual_losses
+        rng = self.rng if rng is None else rng
+        counts = rng.poisson(self.event_frequency, num_years)
+        return self._aggregate_from_counts(counts, rng)
     
-    def _simulate_chunk(self, chunk_size: int, seed: int) -> np.ndarray:
+    def _simulate_chunk(self, chunk_size: int, seed) -> np.ndarray:
         """Run a chunk of annual loss simulations with fixed seed (for parallel reproducibility)."""
-        rng = np.random.default_rng(seed)
-        annual_losses = np.zeros(chunk_size)
-        for i in range(chunk_size):
-            num_events = poisson.rvs(self.event_frequency, random_state=rng)
-            if num_events > 0:
-                losses = self._sample_severity(num_events, rng=rng)
-                annual_losses[i] = losses.sum()
-        return annual_losses
+        return self.simulate_annual_losses(chunk_size, rng=np.random.default_rng(seed))
 
     def monte_carlo_simulation(self) -> Dict:
         """
@@ -211,23 +243,21 @@ class FinancialImpactSimulator:
                 size = min(chunk_size, num_iterations - it)
                 chunks.append((size, it))
                 it += size
-            base_seed = self.random_seed
+            seed_seq = (
+                self.random_seed
+                if isinstance(self.random_seed, np.random.SeedSequence)
+                else np.random.SeedSequence(self.random_seed)
+            )
+            chunk_seeds = seed_seq.spawn(len(chunks))
             logger.info("Running Monte Carlo simulation (%s iterations, n_jobs=%s)...", num_iterations, n_jobs)
             results_list = Parallel(n_jobs=n_jobs)(
-                delayed(self._simulate_chunk)(size, base_seed + idx)
+                delayed(self._simulate_chunk)(size, chunk_seeds[idx])
                 for idx, (size, _) in enumerate(chunks)
             )
             all_losses = np.concatenate(results_list)
         else:
-            num_years = 1
             logger.info("Running Monte Carlo simulation (%s iterations)...", num_iterations)
-            all_losses = []
-            for i in range(num_iterations):
-                annual_loss = self.simulate_annual_losses(num_years)
-                all_losses.extend(annual_loss)
-                if (i + 1) % max(1, num_iterations // 10) == 0:
-                    logger.info("  Completed %s/%s iterations", i + 1, num_iterations)
-            all_losses = np.array(all_losses)
+            all_losses = self.simulate_annual_losses(num_iterations)
 
         duration = time.time() - start
         if _METRICS_AVAILABLE and record_simulation_duration:
@@ -460,7 +490,8 @@ class FinancialImpactSimulator:
         results = quantify_risk_uncertainty(
             losses,
             n_bootstrap=n_bootstrap,
-            include_gpd=include_gpd
+            include_gpd=include_gpd,
+            random_state=self.random_seed,
         )
 
         logger.info(f"Estimation quality: {results['summary']['estimation_quality']}")
@@ -512,7 +543,8 @@ class MultiPerilSimulator:
                  use_correlation: bool = True,
                  copula_type: str = "t",
                  scenario_id: Optional[str] = None,
-                 peril_overrides: Optional[Dict[str, Dict]] = None):
+                 peril_overrides: Optional[Dict[str, Dict]] = None,
+                 random_seed: Optional[int] = None):
         """
         Initialize multi-peril simulator.
 
@@ -523,6 +555,8 @@ class MultiPerilSimulator:
             scenario_id: Optional climate scenario (e.g. RCP4.5_mid, SSP2_2050, high_stress)
             peril_overrides: Optional per-peril ``frequency_base`` / ``severity_params``
                 from live/catalog calibration (see ``hazard_calibration``).
+            random_seed: Master seed; defaults to ``SIMULATION_CONFIG['random_seed']``.
+                Perils and the copula get independent child streams.
         """
         self.perils = perils or list(PERIL_CONFIG.keys())
         self.use_correlation = use_correlation
@@ -531,9 +565,12 @@ class MultiPerilSimulator:
         self.peril_overrides = peril_overrides or {}
         self.simulators = {}
         self.correlation_simulator = None
+        self.random_seed = SIMULATION_CONFIG["random_seed"] if random_seed is None else random_seed
+        child_seeds = np.random.SeedSequence(self.random_seed).spawn(len(self.perils) + 1)
+        self._copula_rng = np.random.default_rng(child_seeds[-1])
 
         # Create simulators for each peril (apply scenario if set)
-        for peril in self.perils:
+        for idx, peril in enumerate(self.perils):
             config = PERIL_CONFIG.get(peril, {})
             override = self.peril_overrides.get(peril) or {}
             freq = float(override.get("frequency_base", config.get("frequency_base", 0.5)))
@@ -543,6 +580,7 @@ class MultiPerilSimulator:
             self.simulators[peril] = FinancialImpactSimulator(
                 event_frequency=freq,
                 severity_params=sev,
+                random_seed=child_seeds[idx],
             )
 
         # Create correlation simulator if enabled
@@ -605,39 +643,28 @@ class MultiPerilSimulator:
         return results
 
     def _simulate_correlated(self, num_iterations: int, results: Dict) -> Dict:
-        """Simulate perils with copula-based correlation."""
-        # Build marginal parameters from config
-        marginal_params = {}
-        for peril in self.perils:
-            cfg = PERIL_CONFIG.get(peril, {})
-            sev = cfg.get('severity_params', {'mu': 15, 'sigma': 2})
-            mu, sigma = sev.get('mu', 15), sev.get('sigma', 2)
-            mean = np.exp(mu + sigma**2 / 2)
-            std = mean * np.sqrt(np.exp(sigma**2) - 1)
-            marginal_params[peril] = {
-                'mean': mean,
-                'std': std,
-                'distribution': 'lognormal'
-            }
+        """
+        Simulate perils with copula-based correlation.
 
-        # Generate correlated losses
-        correlated_losses = self.correlation_simulator.simulate_correlated_losses(
-            num_iterations, marginal_params
+        Each year's event count is Poisson at the peril's (calibrated / scenario)
+        frequency. The leading event's severity comes from the copula uniform
+        through that peril's severity inverse CDF; further events in the same
+        year are independent. Marginal annual losses therefore match the
+        independent path while the leading severities carry the dependence.
+        """
+        u = self.correlation_simulator.generate_correlated_uniforms(
+            num_iterations, self._copula_rng
         )
 
-        # Apply frequency adjustment (not all years have events)
         total_losses = np.zeros(num_iterations)
 
-        for peril in self.perils:
-            cfg = PERIL_CONFIG.get(peril, {})
-            frequency = cfg.get('frequency_base', 0.5)
-
-            # Apply frequency mask
-            rng = np.random.default_rng()
-            event_mask = rng.random(num_iterations) < frequency
-            losses = np.where(event_mask, correlated_losses[peril], 0)
-
+        for idx, peril in enumerate(self.perils):
             simulator = self.simulators[peril]
+            counts = simulator.rng.poisson(simulator.event_frequency, num_iterations)
+            leading = simulator.severity_ppf(u[:, idx])
+            losses = np.where(counts >= 1, leading, 0.0)
+            losses += simulator._aggregate_from_counts(np.maximum(counts - 1, 0), simulator.rng)
+
             metrics = simulator.calculate_aggregate_metrics(losses)
 
             results['by_peril'][peril] = {
@@ -769,7 +796,8 @@ def run_exposure_based_simulation(
     if not _EXPOSURE_AVAILABLE or ExposureStore is None or VulnerabilitySet is None:
         raise RuntimeError("Exposure and vulnerability modules required for exposure-based simulation")
     num_iterations = num_iterations or SIMULATION_CONFIG["monte_carlo_iterations"]
-    random_seed = random_seed or SIMULATION_CONFIG["random_seed"]
+    if random_seed is None:
+        random_seed = SIMULATION_CONFIG["random_seed"]
     rng = np.random.default_rng(random_seed)
 
     by_peril_losses = {p: np.zeros(num_iterations) for p in perils}
@@ -869,7 +897,8 @@ def run_multi_peril_analysis(perils: List[str] = None,
                              scenario_id: Optional[str] = None,
                              exposure_store: Optional["ExposureStore"] = None,
                              vulnerability_set: Optional["VulnerabilitySet"] = None,
-                             peril_overrides: Optional[Dict[str, Dict]] = None) -> Dict:
+                             peril_overrides: Optional[Dict[str, Dict]] = None,
+                             random_seed: Optional[int] = None) -> Dict:
     """
     Run financial impact analysis across multiple perils.
 
@@ -885,22 +914,27 @@ def run_multi_peril_analysis(perils: List[str] = None,
         exposure_store: If set with vulnerability_set, use exposure × vulnerability loss
         vulnerability_set: If set with exposure_store, use exposure-based simulation
         peril_overrides: Live/catalog calibrated frequency and severity by peril
+        random_seed: Seed for simulation and bootstrap; defaults to
+            ``SIMULATION_CONFIG['random_seed']``
 
     Returns:
         Dictionary with multi-peril analysis results
     """
     perils = perils or list(PERIL_CONFIG.keys())
+    if random_seed is None:
+        random_seed = SIMULATION_CONFIG["random_seed"]
 
     if exposure_store is not None and vulnerability_set is not None and _EXPOSURE_AVAILABLE:
         results = run_exposure_based_simulation(
             exposure_store, vulnerability_set, perils,
             num_iterations=num_iterations,
+            random_seed=random_seed,
             scenario_id=scenario_id,
             peril_overrides=peril_overrides,
         )
         contributions = MultiPerilSimulator(
             perils, use_correlation=False, scenario_id=scenario_id,
-            peril_overrides=peril_overrides,
+            peril_overrides=peril_overrides, random_seed=random_seed,
         ).get_peril_contribution(results)
     else:
         simulator = MultiPerilSimulator(
@@ -909,6 +943,7 @@ def run_multi_peril_analysis(perils: List[str] = None,
             copula_type=copula_type,
             scenario_id=scenario_id,
             peril_overrides=peril_overrides,
+            random_seed=random_seed,
         )
         results = simulator.simulate_all_perils(num_iterations)
         contributions = simulator.get_peril_contribution(results)
@@ -949,7 +984,8 @@ def run_multi_peril_analysis(perils: List[str] = None,
         uncertainty_results = quantify_risk_uncertainty(
             aggregate_losses,
             n_bootstrap=n_bootstrap,
-            include_gpd=False  # GPD bootstrap is slow, skip for speed
+            include_gpd=False,  # GPD bootstrap is slow, skip for speed
+            random_state=random_seed,
         )
         output['uncertainty'] = uncertainty_results
         output['aggregate_metrics']['confidence_intervals'] = {

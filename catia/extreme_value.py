@@ -15,12 +15,120 @@ import numpy as np
 from typing import Dict, Tuple, Optional
 from dataclasses import dataclass
 from scipy import stats
-from scipy.optimize import minimize
+from scipy.optimize import minimize, minimize_scalar
 
 from catia.config import LOGGING_CONFIG, RISK_METRICS
 
 logging.basicConfig(level=LOGGING_CONFIG["level"], format=LOGGING_CONFIG["format"])
 logger = logging.getLogger(__name__)
+
+
+def _gpd_neg_log_likelihood(params: np.ndarray, y: np.ndarray) -> float:
+    """GPD negative log-likelihood in (xi, log sigma) parameterization."""
+    xi, log_sigma = float(params[0]), float(params[1])
+    # xi <= -1 makes the likelihood unbounded; keep to the regular region.
+    if not np.isfinite(xi) or not np.isfinite(log_sigma) or xi <= -0.95 or xi > 5.0:
+        return np.inf
+    sigma = np.exp(log_sigma)
+    n = y.size
+    if abs(xi) < 1e-8:
+        return n * log_sigma + float(np.sum(y)) / sigma
+    z = xi * y / sigma
+    if np.any(z <= -1.0):
+        return np.inf
+    return n * log_sigma + (1.0 + 1.0 / xi) * float(np.sum(np.log1p(z)))
+
+
+def _gpd_mom_estimates(y: np.ndarray) -> Tuple[float, float]:
+    """Moment estimators: mean = s/(1-xi), var = s^2/((1-xi)^2 (1-2xi))."""
+    mean = float(np.mean(y))
+    var = float(np.var(y, ddof=1)) if y.size > 1 else 0.0
+    if var <= 0 or mean <= 0:
+        return 0.0, max(mean, 1e-12)
+    xi = 0.5 * (1.0 - mean ** 2 / var)
+    return xi, mean * (1.0 - xi)
+
+
+def _gpd_pwm_estimates(y: np.ndarray) -> Tuple[float, float]:
+    """PWM estimators using a_1 = E[X (1 - F(X))] (Hosking & Wallis, xi = -k)."""
+    n = y.size
+    if n < 2:
+        return 0.0, max(float(np.mean(y)) if n else 1.0, 1e-12)
+    ys = np.sort(y)
+    a0 = float(np.mean(ys))
+    weights = (n - 1 - np.arange(n)) / (n - 1)
+    a1 = float(np.mean(weights * ys))
+    denom = a0 - 2.0 * a1
+    if denom <= 0:
+        return 0.0, max(a0, 1e-12)
+    xi = 2.0 - a0 / denom
+    sigma = 2.0 * a0 * a1 / denom
+    return xi, sigma
+
+
+def _gpd_profile_fit(y: np.ndarray) -> Optional[Tuple[float, float]]:
+    """
+    1D profile-likelihood MLE for GPD (Grimshaw 1993).
+
+    Writing k = xi / sigma (domain k > -1 / max(y), k != 0), setting d(NLL)/d(xi) = 0
+    gives the closed form xi(k) = mean(log(1 + k * y)) and sigma(k) = xi(k) / k > 0,
+    reducing the 2D constrained problem to a 1D search over k.
+    """
+    y_max = float(np.max(y))
+    y_min = float(np.min(y[y > 0])) if np.any(y > 0) else y_max
+    if y_max <= 0:
+        return None
+    n = y.size
+
+    def prof_nll(k: float) -> float:
+        if abs(k) < 1e-12:
+            mean_y = float(np.mean(y))
+            return n * (np.log(mean_y) + 1.0)
+        if k <= -1.0 / y_max:
+            return np.inf
+        xi = float(np.mean(np.log1p(k * y)))
+        if xi <= -0.95 or xi > 5.0:
+            return np.inf
+        sigma = xi / k
+        if sigma <= 0 or not np.isfinite(sigma):
+            return np.inf
+        return n * (np.log(sigma) + xi + 1.0)
+
+    eps = 1e-9 / y_max
+    lo = -1.0 / y_max + eps
+    hi_upper = max(100.0 / max(y_min, 1e-12), 10.0 / y_max)
+
+    candidates = [(0.0, float(np.mean(y)))]  # exponential (xi -> 0) limit
+    # Negative-xi branch: k in (-1/y_max, 0)
+    res_neg = minimize_scalar(prof_nll, bounds=(lo, -eps), method="bounded", options={"xatol": 1e-12})
+    if res_neg.success and np.isfinite(res_neg.fun):
+        k = float(res_neg.x)
+        xi = float(np.mean(np.log1p(k * y)))
+        candidates.append((xi, xi / k))
+
+    # Positive-xi branch: bracket across decades of k > 0
+    grid = np.geomspace(eps, hi_upper, 64)
+    vals = np.array([prof_nll(float(g)) for g in grid])
+    if np.any(np.isfinite(vals)):
+        idx = int(np.nanargmin(vals))
+        a = float(grid[max(0, idx - 2)])
+        b = float(grid[min(len(grid) - 1, idx + 2)])
+        res_pos = minimize_scalar(prof_nll, bounds=(a, b), method="bounded", options={"xatol": 1e-12})
+        if res_pos.success and np.isfinite(res_pos.fun):
+            k = float(res_pos.x)
+            xi = float(np.mean(np.log1p(k * y)))
+            if abs(k) >= 1e-12 and xi / k > 0:
+                candidates.append((xi, xi / k))
+
+    best: Optional[Tuple[float, float]] = None
+    best_nll = np.inf
+    for xi, sigma in candidates:
+        if sigma > 0 and np.isfinite(xi) and np.isfinite(sigma):
+            nll = _gpd_neg_log_likelihood(np.array([xi, np.log(sigma)]), y)
+            if nll < best_nll:
+                best_nll = nll
+                best = (xi, sigma)
+    return best
 
 
 @dataclass
@@ -133,54 +241,62 @@ class ExtremeValueAnalyzer:
         return self.gpd_fit
     
     def _fit_gpd_mle(self, exceedances: np.ndarray) -> Tuple[float, float, bool]:
-        """Maximum Likelihood Estimation for GPD."""
-        def neg_log_likelihood(params):
-            xi, sigma = params
-            if sigma <= 0:
-                return 1e10
-            n = len(exceedances)
-            if abs(xi) < 1e-10:  # Exponential case
-                return n * np.log(sigma) + np.sum(exceedances) / sigma
-            else:
-                z = 1 + xi * exceedances / sigma
-                if np.any(z <= 0):
-                    return 1e10
-                return n * np.log(sigma) + (1 + 1/xi) * np.sum(np.log(z))
-        
-        # Initial estimates using method of moments
-        mean_exc = np.mean(exceedances)
-        var_exc = np.var(exceedances)
-        xi_init = 0.5 * ((mean_exc**2 / var_exc) - 1)
-        sigma_init = mean_exc * (1 - xi_init)
-        
-        result = minimize(neg_log_likelihood, [xi_init, sigma_init],
-                         method='Nelder-Mead', options={'maxiter': 1000})
+        """
+        Maximum Likelihood Estimation for GPD.
 
-        return result.x[0], result.x[1], result.success
+        Normalizes exceedances to unit mean for scale invariance, solves the 1D
+        Grimshaw profile likelihood, and polishes in (xi, log sigma) from
+        profile, PWM, MoM, and exponential starts, keeping the lowest NLL.
+        """
+        y_raw = np.asarray(exceedances, dtype=float)
+        y_raw = y_raw[np.isfinite(y_raw) & (y_raw >= 0)]
+        if y_raw.size < 3:
+            return 0.0, float(max(np.mean(y_raw) if y_raw.size else 1.0, 1e-12)), False
+        scale = float(np.mean(y_raw))
+        if scale <= 0:
+            return 0.0, 1e-12, False
+        y = y_raw / scale
+
+        starts = [(0.0, 0.0)]
+        prof = _gpd_profile_fit(y)
+        if prof is not None:
+            starts.insert(0, (float(np.clip(prof[0], -0.9, 4.5)), float(np.log(prof[1]))))
+        for fitter in (_gpd_pwm_estimates, _gpd_mom_estimates):
+            xi0, sigma0 = fitter(y)
+            if np.isfinite(xi0) and np.isfinite(sigma0) and sigma0 > 0:
+                starts.append((float(np.clip(xi0, -0.45, 1.5)), float(np.log(sigma0))))
+
+        best_x: Optional[np.ndarray] = None
+        best_nll = np.inf
+        converged = False
+        if prof is not None:
+            cand = np.array([prof[0], np.log(prof[1])])
+            nll = _gpd_neg_log_likelihood(cand, y)
+            if np.isfinite(nll):
+                best_x, best_nll, converged = cand, float(nll), True
+
+        for x0 in starts[:3]:
+            res = minimize(
+                _gpd_neg_log_likelihood, np.asarray(x0), args=(y,),
+                method="Nelder-Mead",
+                options={"maxiter": 2000, "xatol": 1e-10, "fatol": 1e-11},
+            )
+            if np.isfinite(res.fun) and res.fun < best_nll:
+                best_x, best_nll, converged = res.x, float(res.fun), bool(res.success)
+
+        if best_x is None:
+            xi0, sigma0 = _gpd_pwm_estimates(y)
+            return float(xi0), float(max(sigma0, 1e-12) * scale), False
+        return float(best_x[0]), float(np.exp(best_x[1]) * scale), converged
 
     def _fit_gpd_mom(self, exceedances: np.ndarray) -> Tuple[float, float, bool]:
-        """Method of Moments estimation for GPD."""
-        mean_exc = np.mean(exceedances)
-        var_exc = np.var(exceedances)
-
-        # MoM estimators
-        xi = 0.5 * ((mean_exc**2 / var_exc) - 1)
-        sigma = mean_exc * (1 - xi)
-
+        """Method of Moments estimation for GPD (valid for xi < 1/2)."""
+        xi, sigma = _gpd_mom_estimates(np.asarray(exceedances, dtype=float))
         return xi, sigma, True
 
     def _fit_gpd_pwm(self, exceedances: np.ndarray) -> Tuple[float, float, bool]:
-        """Probability Weighted Moments estimation for GPD."""
-        n = len(exceedances)
-        sorted_exc = np.sort(exceedances)
-
-        # PWM estimators
-        b0 = np.mean(sorted_exc)
-        b1 = np.sum([(i / (n - 1)) * sorted_exc[i] for i in range(n)]) / n
-
-        xi = 2 - b0 / (b0 - 2 * b1)
-        sigma = 2 * b0 * b1 / (b0 - 2 * b1)
-
+        """Probability Weighted Moments estimation for GPD (Hosking & Wallis 1987)."""
+        xi, sigma = _gpd_pwm_estimates(np.asarray(exceedances, dtype=float))
         return xi, sigma, True
 
     def gpd_var(self, confidence: float = 0.95) -> float:
@@ -278,10 +394,15 @@ class ExtremeValueAnalyzer:
         if self.gpd_fit is None:
             self.fit_gpd()
 
-        # Calculate confidence intervals for different levels
-        confidence_levels = [0.90, 0.95, 0.99, 0.995]
-        var_estimates = {f"var_{int(c*100)}": self.gpd_var(c) for c in confidence_levels}
-        tvar_estimates = {f"tvar_{int(c*100)}": self.gpd_tvar(c) for c in confidence_levels}
+        # Calculate VaR / TVaR across tail confidence levels
+        confidence_levels = [
+            ("90", 0.90),
+            ("95", 0.95),
+            ("99", 0.99),
+            ("99_5", 0.995),
+        ]
+        var_estimates = {f"var_{label}": self.gpd_var(c) for label, c in confidence_levels}
+        tvar_estimates = {f"tvar_{label}": self.gpd_tvar(c) for label, c in confidence_levels}
 
         # Calculate return period levels
         return_periods = RISK_METRICS["return_periods"]

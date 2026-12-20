@@ -20,7 +20,7 @@ from dataclasses import dataclass
 from scipy import stats
 from concurrent.futures import ThreadPoolExecutor, as_completed
 
-from catia.config import LOGGING_CONFIG, RISK_METRICS
+from catia.config import LOGGING_CONFIG, RISK_METRICS, SIMULATION_CONFIG
 from catia.extreme_value import ExtremeValueAnalyzer
 
 logging.basicConfig(level=LOGGING_CONFIG["level"], format=LOGGING_CONFIG["format"])
@@ -74,20 +74,31 @@ class BootstrapAnalyzer:
         Args:
             data: Original loss observations
             n_bootstrap: Number of bootstrap samples
-            random_state: Random seed for reproducibility
+            random_state: Random seed; defaults to ``SIMULATION_CONFIG['random_seed']``
         """
         self.data = np.asarray(data)
         self.n = len(self.data)
         self.n_bootstrap = n_bootstrap
+        if random_state is None:
+            random_state = SIMULATION_CONFIG.get("random_seed")
+        self.random_state = random_state
         self.rng = np.random.default_rng(random_state)
+        self._indices: Optional[np.ndarray] = None
         
         logger.info(f"BootstrapAnalyzer initialized: n={self.n}, "
                    f"n_bootstrap={n_bootstrap}")
     
     def _generate_bootstrap_samples(self) -> np.ndarray:
-        """Generate bootstrap resamples."""
-        return self.rng.choice(self.data, size=(self.n_bootstrap, self.n), 
-                               replace=True)
+        """
+        Bootstrap resamples, drawn once and reused for every statistic so CIs
+        do not depend on the order in which metrics are requested.
+        """
+        if self._indices is None:
+            index_dtype = np.int32 if self.n < 2**31 else np.int64
+            self._indices = self.rng.integers(
+                0, self.n, size=(self.n_bootstrap, self.n), dtype=index_dtype
+            )
+        return self.data[self._indices]
     
     def compute_bootstrap_distribution(self, 
                                        statistic: Callable[[np.ndarray], float]
@@ -153,27 +164,46 @@ class BootstrapAnalyzer:
                       statistic: Callable, 
                       alpha: float) -> Tuple[float, float]:
         """Bias-corrected and accelerated bootstrap interval."""
-        # Bias correction
-        z0 = stats.norm.ppf(np.mean(bootstrap_dist < point_estimate))
-        
-        # Acceleration (jackknife estimate)
+        b_len = max(1, len(bootstrap_dist))
+        prop = float(np.mean(bootstrap_dist < point_estimate))
+        # Degenerate resample (e.g. heavy zero-inflation at lower quantiles):
+        # fall back to percentile bounds rather than norm.ppf(0 or 1) = ±inf -> NaN.
+        if prop <= 0.0 or prop >= 1.0:
+            return (
+                float(np.percentile(bootstrap_dist, alpha / 2 * 100)),
+                float(np.percentile(bootstrap_dist, (1 - alpha / 2) * 100)),
+            )
+        prop = float(np.clip(prop, 0.5 / b_len, 1.0 - 0.5 / b_len))
+        z0 = float(stats.norm.ppf(prop))
+
+        # Acceleration (jackknife across evenly spaced positions if n is large)
+        if self.n <= 200:
+            jk_idx = np.arange(self.n)
+        else:
+            jk_idx = np.linspace(0, self.n - 1, 200, dtype=int)
         jackknife_stats = np.array([
-            statistic(np.delete(self.data, i)) 
-            for i in range(min(self.n, 100))  # Limit for performance
+            statistic(np.delete(self.data, int(i))) for i in jk_idx
         ])
-        jack_mean = np.mean(jackknife_stats)
-        a = np.sum((jack_mean - jackknife_stats)**3) / \
-            (6 * np.sum((jack_mean - jackknife_stats)**2)**1.5 + 1e-10)
-        
-        # Adjusted percentiles
-        z_alpha = stats.norm.ppf(alpha/2)
-        z_1_alpha = stats.norm.ppf(1 - alpha/2)
-        
-        p_lower = stats.norm.cdf(z0 + (z0 + z_alpha) / (1 - a*(z0 + z_alpha)))
-        p_upper = stats.norm.cdf(z0 + (z0 + z_1_alpha) / (1 - a*(z0 + z_1_alpha)))
-        
-        return (np.percentile(bootstrap_dist, p_lower * 100),
-                np.percentile(bootstrap_dist, p_upper * 100))
+        jack_mean = float(np.mean(jackknife_stats))
+        denom_a = 6.0 * float(np.sum((jack_mean - jackknife_stats) ** 2)) ** 1.5
+        a = float(np.sum((jack_mean - jackknife_stats) ** 3)) / denom_a if denom_a > 0 else 0.0
+
+        z_alpha = float(stats.norm.ppf(alpha / 2))
+        z_1_alpha = float(stats.norm.ppf(1 - alpha / 2))
+        d_lo = 1.0 - a * (z0 + z_alpha)
+        d_hi = 1.0 - a * (z0 + z_1_alpha)
+        if d_lo <= 0 or d_hi <= 0:
+            return (
+                float(np.percentile(bootstrap_dist, alpha / 2 * 100)),
+                float(np.percentile(bootstrap_dist, (1 - alpha / 2) * 100)),
+            )
+        p_lower = float(np.clip(stats.norm.cdf(z0 + (z0 + z_alpha) / d_lo), 0.0, 1.0))
+        p_upper = float(np.clip(stats.norm.cdf(z0 + (z0 + z_1_alpha) / d_hi), 0.0, 1.0))
+        lo, hi = (
+            float(np.percentile(bootstrap_dist, p_lower * 100)),
+            float(np.percentile(bootstrap_dist, p_upper * 100)),
+        )
+        return (lo, hi) if lo <= hi else (hi, lo)
 
 
 class RiskMetricUncertainty:
@@ -456,7 +486,8 @@ class RiskMetricUncertainty:
 
 def quantify_risk_uncertainty(losses: np.ndarray,
                               n_bootstrap: int = 500,
-                              include_gpd: bool = True) -> Dict:
+                              include_gpd: bool = True,
+                              random_state: Optional[int] = None) -> Dict:
     """
     Convenience function for comprehensive risk uncertainty analysis.
 
@@ -464,11 +495,12 @@ def quantify_risk_uncertainty(losses: np.ndarray,
         losses: Array of loss observations
         n_bootstrap: Number of bootstrap samples
         include_gpd: Whether to include GPD-based metrics
+        random_state: Bootstrap seed; defaults to ``SIMULATION_CONFIG['random_seed']``
 
     Returns:
         Dictionary with all uncertainty results
     """
-    analyzer = RiskMetricUncertainty(losses, n_bootstrap)
+    analyzer = RiskMetricUncertainty(losses, n_bootstrap, random_state)
     return analyzer.comprehensive_uncertainty_analysis(include_gpd)
 
 
