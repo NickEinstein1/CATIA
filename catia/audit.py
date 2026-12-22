@@ -73,8 +73,9 @@ def get_config_snapshot(
 
 
 def get_config_snapshot_hash(snapshot: Dict[str, Any]) -> str:
-    """Stable hash of config snapshot for change detection."""
-    canonical = json.dumps(snapshot, sort_keys=True, default=str)
+    """Stable hash of config snapshot for change detection (ignores ``snapshot_at``)."""
+    stable = {k: v for k, v in snapshot.items() if k != "snapshot_at"}
+    canonical = json.dumps(stable, sort_keys=True, default=str)
     return hashlib.sha256(canonical.encode()).hexdigest()[:16]
 
 

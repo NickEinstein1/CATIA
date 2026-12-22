@@ -10,6 +10,7 @@ Silent mock substitution in live mode is disabled unless ``CATIA_ALLOW_MOCK_FALL
 
 from __future__ import annotations
 
+import hashlib
 import logging
 from typing import Any, Dict, List, Optional, Tuple
 
@@ -26,6 +27,12 @@ from catia.data_policy import (
     provenance_blob,
     use_mock_by_default,
 )
+
+def _stable_seed(*parts: Any) -> int:
+    """Process-independent seed; built-in ``hash()`` is salted per interpreter (PYTHONHASHSEED)."""
+    key = "\x1f".join(str(p) for p in parts).encode("utf-8")
+    return int.from_bytes(hashlib.sha256(key).digest()[:4], "little")
+
 
 try:
     from catia.data.cache import FileDataCache
@@ -219,7 +226,7 @@ class DataAcquisition:
         end = pd.to_datetime(end_date)
         dates = pd.date_range(start=start, end=end, freq="D")
         n = len(dates)
-        rng = np.random.default_rng(abs(hash(region)) % (2**32))
+        rng = np.random.default_rng(_stable_seed("climate", region))
         data = {
             "date": dates,
             "temperature": rng.normal(20, 5, n),
@@ -233,7 +240,7 @@ class DataAcquisition:
         return pd.DataFrame(data)
 
     def _generate_mock_socioeconomic_data(self, region: str) -> pd.DataFrame:
-        rng = np.random.default_rng(abs(hash(region)) % (2**32))
+        rng = np.random.default_rng(_stable_seed("socioeconomic", region))
         return pd.DataFrame(
             {
                 "region": [region],
@@ -251,7 +258,7 @@ class DataAcquisition:
         base_freq = peril_config.get("frequency_base", 0.5)
         years_of_history = 24
         expected_events = int(base_freq * years_of_history)
-        rng = np.random.default_rng(abs(hash((region, event_type))) % (2**32))
+        rng = np.random.default_rng(_stable_seed("events", region, event_type))
         n_events = int(rng.integers(max(3, expected_events - 5), expected_events + 10))
         seasonality = peril_config.get("seasonality", list(range(1, 13)))
         years = rng.choice(range(2000, 2024), n_events)

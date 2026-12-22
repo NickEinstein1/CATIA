@@ -71,6 +71,30 @@ def _spliced_threshold_from_config(severity_params: Dict) -> float:
     return float(lognorm.ppf(q, s=body_s, scale=body_scale))
 
 
+def _lhs_uniform_1d(n: int, rng: np.random.Generator) -> np.ndarray:
+    """Randomly permuted 1D Latin Hypercube sample in (1e-15, 1 - 1e-15)."""
+    if n <= 0:
+        return np.empty(0, dtype=float)
+    if n == 1:
+        return np.clip(rng.random(1), 1e-15, 1.0 - 1e-15)
+    u = (np.arange(n, dtype=float) + rng.random(n)) / n
+    rng.shuffle(u)
+    return np.clip(u, 1e-15, 1.0 - 1e-15)
+
+
+def _sample_poisson_lhs(lam: float, n: int, rng: np.random.Generator) -> np.ndarray:
+    """Stratified Poisson(lam) counts via inverse CDF over a 1D LHS grid."""
+    if n <= 0:
+        return np.empty(0, dtype=np.int64)
+    if lam <= 0:
+        return np.zeros(n, dtype=np.int64)
+    u = _lhs_uniform_1d(n, rng)
+    k_max = int(max(32, np.ceil(lam + 14.0 * np.sqrt(lam + 1.0))))
+    cdf = poisson.cdf(np.arange(k_max + 1), lam)
+    cdf[-1] = 1.0
+    return np.searchsorted(cdf, u, side="left").astype(np.int64)
+
+
 # ============================================================================
 # FINANCIAL IMPACT SIMULATOR CLASS
 # ============================================================================
@@ -102,8 +126,8 @@ class FinancialImpactSimulator:
         logger.info(f"FinancialImpactSimulator initialized (frequency={event_frequency})")
 
     def severity_ppf(self, u: np.ndarray) -> np.ndarray:
-        """Inverse CDF of the configured severity (used for copula-driven draws)."""
-        u = np.clip(np.asarray(u, dtype=float), 1e-12, 1.0 - 1e-12)
+        """Inverse CDF of the configured severity (used for LHS & copula-driven draws)."""
+        u = np.clip(np.asarray(u, dtype=float), 1e-15, 1.0 - 1e-15)
         p = self.severity_params
         if self.severity_dist == "Lognormal":
             return lognorm.ppf(u, s=p["sigma"], scale=np.exp(p["mu"]))
@@ -124,17 +148,17 @@ class FinancialImpactSimulator:
             body = u <= p_body
             if p_body > 0:
                 out[body] = lognorm.ppf(
-                    np.clip(u[body] / p_body, 1e-12, 1 - 1e-12), s=body_s, scale=body_scale
+                    np.clip(u[body] / p_body, 1e-15, 1 - 1e-15), s=body_s, scale=body_scale
                 )
-            tail_u = (u[~body] - p_body) / max(1.0 - p_body, 1e-12)
+            tail_u = (u[~body] - p_body) / max(1.0 - p_body, 1e-15)
             out[~body] = pareto.ppf(
-                np.clip(tail_u, 1e-12, 1 - 1e-12), p.get("tail_shape", 2.0), scale=threshold
+                np.clip(tail_u, 1e-15, 1 - 1e-15), p.get("tail_shape", 2.0), scale=threshold
             )
             return out
         raise ValueError(f"Unknown severity distribution: {self.severity_dist}")
 
     def _aggregate_from_counts(self, counts: np.ndarray, rng: np.random.Generator) -> np.ndarray:
-        """Sum ``counts[i]`` iid severities into slot i (vectorized compound draw)."""
+        """Sum ``counts[i]`` stratified severities into slot i (vectorized compound draw)."""
         counts = np.asarray(counts, dtype=np.int64)
         total = int(counts.sum())
         out = np.zeros(counts.size)
@@ -146,77 +170,52 @@ class FinancialImpactSimulator:
         return out
 
     def _sample_severity(self, size: int, rng=None) -> np.ndarray:
-        """Sample severity losses from the configured distribution."""
-        kw = {} if rng is None else {"random_state": rng}
-        p = self.severity_params
-        if self.severity_dist == "Lognormal":
-            return lognorm.rvs(
-                s=p["sigma"],
-                scale=np.exp(p["mu"]),
-                size=size,
-                **kw,
-            )
-        if self.severity_dist == "Pareto":
-            return pareto.rvs(
-                p["shape"],
-                scale=p["scale"],
-                size=size,
-                **kw,
-            )
-        if self.severity_dist == "Weibull":
-            return weibull_min.rvs(
-                c=p["c"],
-                scale=p["scale"],
-                size=size,
-                **kw,
-            )
-        if self.severity_dist == "Gamma":
-            return gamma.rvs(
-                a=p["a"],
-                scale=p["scale"],
-                size=size,
-                **kw,
-            )
+        """Sample severity losses via randomized Latin Hypercube inverse CDF."""
+        rng = self.rng if rng is None else rng
         if self.severity_dist == "Spliced":
             return self._sample_spliced(size, rng)
-        raise ValueError(f"Unknown severity distribution: {self.severity_dist}")
+        return self.severity_ppf(_lhs_uniform_1d(size, rng))
 
     def _sample_spliced(self, size: int, rng=None) -> np.ndarray:
-        """Spliced: body (lognormal) below threshold, tail (Pareto) above."""
+        """Spliced: body (lognormal) below threshold, tail (Pareto) above, via LHS."""
+        rng = self.rng if rng is None else rng
         p = self.severity_params
         threshold = p.get("threshold")
         if threshold is None:
             threshold = _spliced_threshold_from_config(p)
-        body_s = self.severity_params.get("body_sigma", self.severity_params.get("sigma", 2))
-        body_scale = np.exp(self.severity_params.get("body_mu", self.severity_params.get("mu", 15)))
+        body_s = p.get("body_sigma", p.get("sigma", 2))
+        body_scale = np.exp(p.get("body_mu", p.get("mu", 15)))
         p_body = float(lognorm.cdf(threshold, s=body_s, scale=body_scale))
-        kw = {} if rng is None else {"random_state": rng}
-        U = (rng.uniform(0, 1, size=size) if rng is not None else np.random.uniform(0, 1, size=size))
+        u = _lhs_uniform_1d(size, rng)
         out = np.empty(size)
-        n_body = (U <= p_body).sum()
-        n_tail = size - n_body
-        if n_body > 0:
-            u_body = (U[U <= p_body] / p_body) if p_body > 0 else np.zeros(n_body)
-            out[U <= p_body] = lognorm.ppf(np.clip(u_body, 1e-10, 1 - 1e-10), s=body_s, scale=body_scale)
-        if n_tail > 0:
-            tail_shape = self.severity_params.get("tail_shape", 2.0)
-            out[U > p_body] = pareto.rvs(tail_shape, scale=threshold, size=n_tail, **kw)
+        body = u <= p_body
+        if np.any(body) and p_body > 0:
+            out[body] = lognorm.ppf(
+                np.clip(u[body] / p_body, 1e-15, 1 - 1e-15), s=body_s, scale=body_scale
+            )
+        elif np.any(body):
+            out[body] = threshold
+        if np.any(~body):
+            tail_u = (u[~body] - p_body) / max(1.0 - p_body, 1e-15)
+            out[~body] = pareto.ppf(
+                np.clip(tail_u, 1e-15, 1 - 1e-15), p.get("tail_shape", 2.0), scale=threshold
+            )
         return out
-    
+
     def simulate_annual_losses(self, num_years: int = 1,
                                rng: Optional[np.random.Generator] = None) -> np.ndarray:
         """
-        Simulate annual aggregate losses (compound Poisson).
-        
+        Simulate annual aggregate losses (stratified compound Poisson).
+
         Args:
             num_years: Number of years to simulate
             rng: Generator to draw from; defaults to this instance's seeded stream
-        
+
         Returns:
             Array of annual aggregate losses
         """
         rng = self.rng if rng is None else rng
-        counts = rng.poisson(self.event_frequency, num_years)
+        counts = _sample_poisson_lhs(self.event_frequency, num_years, rng)
         return self._aggregate_from_counts(counts, rng)
     
     def _simulate_chunk(self, chunk_size: int, seed) -> np.ndarray:
@@ -341,9 +340,10 @@ class FinancialImpactSimulator:
         results = {}
         
         for rp in return_periods:
-            # Return period = 1 / (1 - percentile)
+            # Return period = 1 / (1 - percentile); Hazen plotting position (k - 0.5)/n
+            # aligns with LHS stratum midpoints and eliminates linear-interpolation tail bias.
             percentile = 1 - (1 / rp)
-            loss_level = np.percentile(losses, percentile * 100)
+            loss_level = float(np.percentile(losses, percentile * 100, method="hazen"))
             results[f"{rp}_year"] = loss_level
         
         logger.info("Return Period Analysis:")
@@ -398,7 +398,7 @@ class FinancialImpactSimulator:
         return np.mean(((data - mean) / std) ** 4) - 3
 
     def calculate_evt_metrics(self, losses: np.ndarray,
-                              threshold_percentile: float = 90.0) -> Dict:
+                              threshold_percentile: Optional[float] = None) -> Dict:
         """
         Calculate EVT-based risk metrics using Generalized Pareto Distribution.
 
@@ -660,7 +660,7 @@ class MultiPerilSimulator:
 
         for idx, peril in enumerate(self.perils):
             simulator = self.simulators[peril]
-            counts = simulator.rng.poisson(simulator.event_frequency, num_iterations)
+            counts = _sample_poisson_lhs(simulator.event_frequency, num_iterations, simulator.rng)
             leading = simulator.severity_ppf(u[:, idx])
             losses = np.where(counts >= 1, leading, 0.0)
             losses += simulator._aggregate_from_counts(np.maximum(counts - 1, 0), simulator.rng)
@@ -721,14 +721,15 @@ class MultiPerilSimulator:
 # ============================================================================
 
 def _sample_intensity(peril: str, size: int, rng: np.random.Generator) -> np.ndarray:
-    """Sample hazard intensity for a peril using INTENSITY_DISTRIBUTION (e.g. Weibull)."""
+    """Sample hazard intensity for a peril using stratified LHS inverse CDF."""
+    u = _lhs_uniform_1d(size, rng)
     cfg = INTENSITY_DISTRIBUTION.get(peril, {"dist": "weibull", "scale": 50, "shape": 2.0})
     if cfg.get("dist") == "weibull":
-        scale = cfg.get("scale", 50)
-        shape = cfg.get("shape", 2.0)
-        return weibull_min.rvs(shape, scale=scale, size=size, random_state=rng)
+        scale = float(cfg.get("scale", 50))
+        shape = float(cfg.get("shape", 2.0))
+        return scale * ((-np.log1p(-u)) ** (1.0 / shape))
     # Fallback: uniform over a range
-    return rng.uniform(0, 100, size=size)
+    return 100.0 * u
 
 
 def _simulate_exposure_based_one_year(
@@ -798,23 +799,46 @@ def run_exposure_based_simulation(
     num_iterations = num_iterations or SIMULATION_CONFIG["monte_carlo_iterations"]
     if random_seed is None:
         random_seed = SIMULATION_CONFIG["random_seed"]
-    rng = np.random.default_rng(random_seed)
 
     by_peril_losses = {p: np.zeros(num_iterations) for p in perils}
     aggregate_losses = np.zeros(num_iterations)
 
-    for i in range(num_iterations):
-        peril_annual, agg = _simulate_exposure_based_one_year(
-            exposure_store,
-            vulnerability_set,
-            perils,
-            rng,
-            scenario_id=scenario_id,
-            peril_overrides=peril_overrides,
-        )
-        for p in perils:
-            by_peril_losses[p][i] = peril_annual[p]
-        aggregate_losses[i] = agg
+    records = exposure_store.records()
+    if records and perils:
+        scenario_adj = {}
+        if scenario_id and scenario_id != "baseline" and _CLIMATE_SCENARIOS_AVAILABLE:
+            try:
+                from catia.climate_scenarios import get_scenario_adjustments
+                scenario_adj = get_scenario_adjustments(scenario_id)
+            except Exception:
+                pass
+
+        overrides = peril_overrides or {}
+        total_tiv = exposure_store.get_total_tiv()
+        child_seeds = np.random.SeedSequence(random_seed).spawn(len(perils))
+
+        for idx, peril in enumerate(perils):
+            peril_rng = np.random.default_rng(child_seeds[idx])
+            ov = overrides.get(peril) or {}
+            freq = float(
+                ov.get("frequency_base", PERIL_CONFIG.get(peril, {}).get("frequency_base", 0.5))
+            )
+            freq_mult = scenario_adj.get(peril, {}).get("frequency_multiplier", 1.0)
+            sev_mult = scenario_adj.get(peril, {}).get("severity_multiplier", 1.0)
+            counts = _sample_poisson_lhs(freq * freq_mult, num_iterations, peril_rng)
+            total_events = int(counts.sum())
+            if total_events > 0:
+                intensities = _sample_intensity(peril, total_events, peril_rng)
+                event_losses = np.array(
+                    [
+                        total_tiv * vulnerability_set.damage_ratio(peril, float(x)) * sev_mult
+                        for x in intensities
+                    ],
+                    dtype=float,
+                )
+                owner = np.repeat(np.arange(num_iterations), counts)
+                np.add.at(by_peril_losses[peril], owner, event_losses)
+            aggregate_losses += by_peril_losses[peril]
 
     results = {"by_peril": {}, "aggregate": {}, "correlation_used": False}
     aggregate_simulator = FinancialImpactSimulator(1.0, {"mu": 15, "sigma": 2})

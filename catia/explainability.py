@@ -30,7 +30,7 @@ except ImportError:
     SHAP_AVAILABLE = False
     shap = None
 
-from catia.config import LOGGING_CONFIG
+from catia.config import LOGGING_CONFIG, ML_CONFIG
 
 logging.basicConfig(level=LOGGING_CONFIG["level"], format=LOGGING_CONFIG["format"])
 logger = logging.getLogger(__name__)
@@ -76,7 +76,7 @@ class RiskExplainer:
     """
     
     def __init__(self, model: Any, feature_names: List[str] = None,
-                 background_samples: int = 100):
+                 background_samples: int = 100, random_state: Optional[int] = None):
         """
         Initialize the explainer.
         
@@ -84,6 +84,7 @@ class RiskExplainer:
             model: Trained sklearn-compatible model
             feature_names: Names of input features
             background_samples: Number of background samples for SHAP
+            random_state: Seed for background sampling (defaults to ML config seed)
         """
         if not SHAP_AVAILABLE:
             raise ImportError("SHAP library not installed. Run: pip install shap")
@@ -91,6 +92,9 @@ class RiskExplainer:
         self.model = model
         self.feature_names = feature_names
         self.background_samples = background_samples
+        if random_state is None:
+            random_state = ML_CONFIG["hyperparameters"].get("random_state", 42)
+        self.rng = np.random.default_rng(random_state)
         self.explainer = None
         self.shap_values = None
         self.background_data = None
@@ -106,7 +110,7 @@ class RiskExplainer:
         """
         # Sample background data if needed
         if len(X) > self.background_samples:
-            indices = np.random.choice(len(X), self.background_samples, replace=False)
+            indices = self.rng.choice(len(X), self.background_samples, replace=False)
             self.background_data = X[indices]
         else:
             self.background_data = X

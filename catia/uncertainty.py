@@ -309,8 +309,8 @@ class RiskMetricUncertainty:
         def fit_gpd_and_get_shape(data):
             try:
                 analyzer = ExtremeValueAnalyzer(data)
-                threshold = np.percentile(data, threshold_percentile)
-                result = analyzer.fit_gpd(threshold=threshold, method="mle")
+                threshold = analyzer.select_threshold(method="percentile", percentile=threshold_percentile)
+                result = analyzer.fit_gpd(threshold=threshold)
                 return result.shape
             except Exception:
                 return np.nan
@@ -318,8 +318,8 @@ class RiskMetricUncertainty:
         def fit_gpd_and_get_scale(data):
             try:
                 analyzer = ExtremeValueAnalyzer(data)
-                threshold = np.percentile(data, threshold_percentile)
-                result = analyzer.fit_gpd(threshold=threshold, method="mle")
+                threshold = analyzer.select_threshold(method="percentile", percentile=threshold_percentile)
+                result = analyzer.fit_gpd(threshold=threshold)
                 return result.scale
             except Exception:
                 return np.nan
@@ -355,8 +355,8 @@ class RiskMetricUncertainty:
         def gpd_var_statistic(data):
             try:
                 analyzer = ExtremeValueAnalyzer(data)
-                threshold = np.percentile(data, threshold_percentile)
-                analyzer.fit_gpd(threshold=threshold, method="mle")
+                threshold = analyzer.select_threshold(method="percentile", percentile=threshold_percentile)
+                analyzer.fit_gpd(threshold=threshold)
                 return analyzer.gpd_var(var_confidence)
             except Exception:
                 return np.nan
@@ -555,8 +555,8 @@ if __name__ == "__main__":
     # Demo
     from scipy.stats import lognorm
 
-    np.random.seed(42)
-    losses = lognorm.rvs(s=2, scale=np.exp(14), size=5000)
+    rng = np.random.default_rng(42)
+    losses = lognorm.rvs(s=2, scale=np.exp(14), size=5000, random_state=rng)
 
     print("Running uncertainty analysis...")
     results = quantify_risk_uncertainty(losses, n_bootstrap=200, include_gpd=True)

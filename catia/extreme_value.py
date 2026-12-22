@@ -165,57 +165,125 @@ class ExtremeValueAnalyzer:
         self.gpd_fit: Optional[GPDFitResult] = None
         logger.info(f"ExtremeValueAnalyzer initialized with {self.n} observations")
     
-    def select_threshold(self, method: str = "percentile", 
+    def select_threshold(self, method: str = "percentile",
                          percentile: float = 90.0) -> float:
         """
         Select threshold for POT analysis.
-        
+
         Args:
             method: Selection method ('percentile', 'mean_residual', 'sqrt_n')
             percentile: Percentile for threshold (default 90th)
-        
+
         Returns:
             Selected threshold value
         """
+        pos = np.sort(self.data[self.data > 0])
         if method == "percentile":
-            threshold = np.percentile(self.data, percentile)
+            threshold = float(np.percentile(self.data, percentile))
+            # Avoid degenerating onto a zero point-mass (e.g. compound-Poisson zero-loss years).
+            if threshold <= 0.0 and pos.size > 0:
+                threshold = float(np.percentile(pos, percentile))
         elif method == "sqrt_n":
             # Use top sqrt(n) observations (Hill estimator rule of thumb)
             k = int(np.sqrt(self.n))
             sorted_data = np.sort(self.data)[::-1]
-            threshold = sorted_data[k] if k < self.n else sorted_data[-1]
+            threshold = float(sorted_data[k] if k < self.n else sorted_data[-1])
+            if threshold <= 0.0 and pos.size > 1:
+                k_pos = min(max(1, int(np.sqrt(pos.size))), pos.size - 1)
+                threshold = float(pos[-k_pos - 1])
         elif method == "mean_residual":
-            # Mean residual life plot approach - find stability region
-            threshold = np.percentile(self.data, 90)  # Fallback to 90th
+            threshold = self._select_threshold_stability(pos)
         else:
             raise ValueError(f"Unknown threshold method: {method}")
-        
+
         logger.info(f"Selected threshold: ${threshold:,.0f} (method={method})")
         return threshold
-    
+
+    def _select_threshold_stability(self, pos_sorted: np.ndarray) -> float:
+        """
+        Automated POT threshold selection combining upper-tail Anderson-Darling
+        goodness-of-fit (Choulakian & Stephens 2001; Bader et al. 2018) with
+        local shape-parameter stability on positive observations.
+        """
+        if pos_sorted.size < 30:
+            base = pos_sorted if pos_sorted.size > 0 else self.data
+            return float(np.percentile(base, 80))
+
+        n_pos = pos_sorted.size
+        k_min = max(30, int(0.8 * np.sqrt(n_pos)))
+        k_max = min(max(k_min + 10, int(3.0 * np.sqrt(n_pos))), int(0.20 * n_pos))
+        if k_max <= k_min:
+            idx = min(k_min, n_pos - 1)
+            return float(pos_sorted[-idx])
+
+        ks = np.unique(np.geomspace(k_min, k_max, 12).astype(int))
+        fits = []
+        for k in ks:
+            if k >= n_pos:
+                continue
+            u = float(pos_sorted[-k - 1])
+            y = pos_sorted[pos_sorted > u] - u
+            if y.size < 20:
+                continue
+            xi, sig, _ = self._fit_gpd_penalized_mle(y)
+            if sig <= 0 or not np.isfinite(sig):
+                continue
+            if abs(xi) < 1e-8:
+                cdf = 1.0 - np.exp(-y / sig)
+            else:
+                z = np.maximum(1.0 + xi * y / sig, 1e-15)
+                cdf = 1.0 - z ** (-1.0 / xi)
+            cdf = np.clip(cdf, 1e-12, 1.0 - 1e-12)
+            m = y.size
+            i = np.arange(1, m + 1)
+            ad = float(-m - np.mean((2 * i - 1) * (np.log(cdf) + np.log1p(-cdf[::-1]))))
+            fits.append((u, xi, ad, m))
+
+        if not fits:
+            return float(np.percentile(pos_sorted, 90))
+
+        best_u = fits[len(fits) // 2][0]
+        best_score = np.inf
+        for idx, (u, xi, ad, m) in enumerate(fits):
+            stab = 0.0
+            if len(fits) >= 3:
+                nbrs = [
+                    fits[j][1]
+                    for j in range(max(0, idx - 1), min(len(fits), idx + 2))
+                    if j != idx
+                ]
+                stab = float(np.mean([abs(xi - xj) for xj in nbrs])) * 2.0
+            score = ad + stab + 1.5 / np.sqrt(m)
+            if score < best_score:
+                best_score = score
+                best_u = u
+        return best_u
+
     def fit_gpd(self, threshold: Optional[float] = None,
-                method: str = "mle") -> GPDFitResult:
+                method: str = "penalized_mle") -> GPDFitResult:
         """
         Fit Generalized Pareto Distribution to exceedances.
-        
+
         Args:
             threshold: Threshold value (auto-selected if None)
-            method: Fitting method ('mle', 'mom', 'pwm')
-        
+            method: Fitting method ('penalized_mle' / 'gmle', 'mle', 'mom', 'pwm')
+
         Returns:
             GPDFitResult with fitted parameters
         """
         if threshold is None:
             threshold = self.select_threshold()
-        
+
         # Get exceedances
         exceedances = self.data[self.data > threshold] - threshold
         n_exceed = len(exceedances)
-        
+
         if n_exceed < 10:
             logger.warning(f"Only {n_exceed} exceedances - results may be unreliable")
-        
-        if method == "mle":
+
+        if method in ("penalized_mle", "gmle"):
+            shape, scale, convergence = self._fit_gpd_penalized_mle(exceedances)
+        elif method == "mle":
             shape, scale, convergence = self._fit_gpd_mle(exceedances)
         elif method == "mom":
             shape, scale, convergence = self._fit_gpd_mom(exceedances)
@@ -223,7 +291,7 @@ class ExtremeValueAnalyzer:
             shape, scale, convergence = self._fit_gpd_pwm(exceedances)
         else:
             raise ValueError(f"Unknown fitting method: {method}")
-        
+
         self.gpd_fit = GPDFitResult(
             shape=shape,
             scale=scale,
@@ -234,12 +302,12 @@ class ExtremeValueAnalyzer:
             method=method,
             convergence=convergence
         )
-        
+
         logger.info(f"GPD fit: shape(ξ)={shape:.4f}, scale(σ)=${scale:,.0f}")
         logger.info(f"  Exceedances: {n_exceed}/{self.n} ({100*n_exceed/self.n:.1f}%)")
-        
+
         return self.gpd_fit
-    
+
     def _fit_gpd_mle(self, exceedances: np.ndarray) -> Tuple[float, float, bool]:
         """
         Maximum Likelihood Estimation for GPD.
@@ -266,6 +334,12 @@ class ExtremeValueAnalyzer:
             if np.isfinite(xi0) and np.isfinite(sigma0) and sigma0 > 0:
                 starts.append((float(np.clip(xi0, -0.45, 1.5)), float(np.log(sigma0))))
 
+        def finite_nll(params: np.ndarray) -> float:
+            val = _gpd_neg_log_likelihood(params, y)
+            if not np.isfinite(val):
+                return 1e30 + float(np.sum(np.square(params))) * 1e6
+            return val
+
         best_x: Optional[np.ndarray] = None
         best_nll = np.inf
         converged = False
@@ -275,19 +349,73 @@ class ExtremeValueAnalyzer:
             if np.isfinite(nll):
                 best_x, best_nll, converged = cand, float(nll), True
 
-        for x0 in starts[:3]:
+        for x0 in starts[:2]:
             res = minimize(
-                _gpd_neg_log_likelihood, np.asarray(x0), args=(y,),
+                finite_nll, np.asarray(x0),
                 method="Nelder-Mead",
-                options={"maxiter": 2000, "xatol": 1e-10, "fatol": 1e-11},
+                options={"maxiter": 1000, "xatol": 1e-10, "fatol": 1e-11},
             )
-            if np.isfinite(res.fun) and res.fun < best_nll:
-                best_x, best_nll, converged = res.x, float(res.fun), bool(res.success)
+            val = _gpd_neg_log_likelihood(res.x, y)
+            if np.isfinite(val) and val < best_nll:
+                best_x, best_nll, converged = res.x, float(val), bool(res.success)
 
         if best_x is None:
             xi0, sigma0 = _gpd_pwm_estimates(y)
             return float(xi0), float(max(sigma0, 1e-12) * scale), False
         return float(best_x[0]), float(np.exp(best_x[1]) * scale), converged
+
+    def _fit_gpd_penalized_mle(self, exceedances: np.ndarray) -> Tuple[float, float, bool]:
+        """
+        Penalized / Empirical-Bayes GPD MLE (Coles & Dixon 1999; Hosking & Wallis 1987).
+
+        In small samples, unconstrained MLE occasionally produces extreme positive
+        shape spikes (xi_hat > 1) that explode 1-in-1,000 quantiles (~1000^xi).
+        An O(1) L-moment (PWM) anchor + upper-tail barrier regularizes xi > 0 in
+        small samples while vanishing at rate O(1/n) as n grows, preserving
+        asymptotic MLE efficiency, exact scale invariance, and quantile coherence.
+        """
+        y_raw = np.asarray(exceedances, dtype=float)
+        y_raw = y_raw[np.isfinite(y_raw) & (y_raw >= 0)]
+        if y_raw.size < 3:
+            return 0.0, float(max(np.mean(y_raw) if y_raw.size else 1.0, 1e-12)), False
+        scale = float(np.mean(y_raw))
+        if scale <= 0:
+            return 0.0, 1e-12, False
+        y = y_raw / scale
+
+        xi_mle, sig_mle_scaled, conv = self._fit_gpd_mle(y)
+        if xi_mle <= 0.0:
+            return float(xi_mle), float(sig_mle_scaled * scale), conv
+
+        xi_pwm, _ = _gpd_pwm_estimates(y)
+        xi_anchor = float(np.clip(xi_pwm if np.isfinite(xi_pwm) else 0.2, 0.0, 0.95))
+        xi_max = 1.5
+        x0 = np.array([
+            min(0.5 * xi_mle + 0.5 * xi_anchor, xi_max - 0.1),
+            np.log(max(sig_mle_scaled, 1e-12)),
+        ])
+
+        def pen_obj(params: np.ndarray) -> float:
+            xi, ls = float(params[0]), float(params[1])
+            if xi <= -0.95 or xi >= xi_max or ls < -30.0 or ls > 30.0:
+                return 1e30 + (xi ** 2 + ls ** 2) * 1e6
+            nll = _gpd_neg_log_likelihood(params, y)
+            if not np.isfinite(nll):
+                return 1e30 + (xi ** 2 + ls ** 2) * 1e6
+            pen = 0.0
+            if xi > 0.0:
+                if xi > xi_anchor:
+                    pen += 8.0 * ((xi - xi_anchor) ** 2)
+                pen += 0.5 * (xi / (xi_max - xi))
+            return nll + pen
+
+        res = minimize(
+            pen_obj, x0, method="Nelder-Mead",
+            options={"maxiter": 800, "xatol": 1e-9, "fatol": 1e-10},
+        )
+        if np.isfinite(res.fun) and res.fun < 1e29:
+            return float(res.x[0]), float(np.exp(res.x[1]) * scale), bool(res.success)
+        return float(xi_mle), float(sig_mle_scaled * scale), conv
 
     def _fit_gpd_mom(self, exceedances: np.ndarray) -> Tuple[float, float, bool]:
         """Method of Moments estimation for GPD (valid for xi < 1/2)."""
@@ -320,14 +448,18 @@ class ExtremeValueAnalyzer:
         zeta_u = self.gpd_fit.exceedance_rate
 
         p = confidence
+        p_exceed = 1.0 - p
+        if zeta_u <= 0:
+            return float(np.percentile(self.data, p * 100.0, method="hazen"))
+        if p_exceed > zeta_u and u > 0:
+            return float(np.percentile(self.data, p * 100.0, method="hazen"))
 
         if abs(xi) < 1e-10:
-            # Exponential case
-            var = u + sigma * np.log(zeta_u / (1 - p))
+            var = u + sigma * np.log(zeta_u / p_exceed)
         else:
-            var = u + (sigma / xi) * ((zeta_u / (1 - p))**xi - 1)
+            var = u + (sigma / xi) * ((zeta_u / p_exceed) ** xi - 1.0)
 
-        return var
+        return float(var)
 
     def gpd_tvar(self, confidence: float = 0.95) -> float:
         """
@@ -346,15 +478,28 @@ class ExtremeValueAnalyzer:
 
         xi = self.gpd_fit.shape
         sigma = self.gpd_fit.scale
+        u = self.gpd_fit.threshold
+        zeta_u = self.gpd_fit.exceedance_rate
         var = self.gpd_var(confidence)
 
         if xi >= 1:
             logger.warning("TVaR undefined for xi >= 1 (infinite mean)")
             return np.inf
 
-        tvar = var / (1 - xi) + (sigma - xi * self.gpd_fit.threshold) / (1 - xi)
+        p_exceed = 1.0 - confidence
+        if zeta_u <= 0:
+            tail = self.data[self.data >= var]
+            return float(np.mean(tail)) if tail.size else float(var)
+        if p_exceed > zeta_u and u > 0:
+            mid = self.data[(self.data >= var) & (self.data <= u)]
+            mid_prob = max(p_exceed - zeta_u, 0.0)
+            mid_mean = float(np.mean(mid)) if mid.size else 0.5 * (var + u)
+            tail_mean_u = u + sigma / (1.0 - xi)
+            return float((mid_prob * mid_mean + zeta_u * tail_mean_u) / p_exceed)
 
-        return tvar
+        tvar = var / (1 - xi) + (sigma - xi * u) / (1 - xi)
+
+        return float(tvar)
 
     def gpd_return_level(self, return_period: float) -> float:
         """
@@ -369,20 +514,7 @@ class ExtremeValueAnalyzer:
         if self.gpd_fit is None:
             self.fit_gpd()
 
-        xi = self.gpd_fit.shape
-        sigma = self.gpd_fit.scale
-        u = self.gpd_fit.threshold
-        zeta_u = self.gpd_fit.exceedance_rate
-
-        # Probability of exceedance for return period
-        p_exceed = 1 / return_period
-
-        if abs(xi) < 1e-10:
-            return_level = u + sigma * np.log(zeta_u / p_exceed)
-        else:
-            return_level = u + (sigma / xi) * ((zeta_u / p_exceed)**xi - 1)
-
-        return return_level
+        return self.gpd_var(1.0 - 1.0 / return_period)
 
     def calculate_all_evt_metrics(self) -> Dict:
         """
@@ -426,10 +558,16 @@ class ExtremeValueAnalyzer:
             'comparison': {
                 'empirical_var_95': empirical_var_95,
                 'gpd_var_95': var_estimates['var_95'],
-                'var_difference_pct': (var_estimates['var_95'] - empirical_var_95) / empirical_var_95 * 100,
+                'var_difference_pct': (
+                    (var_estimates['var_95'] - empirical_var_95) / empirical_var_95 * 100
+                    if empirical_var_95 > 0 else 0.0
+                ),
                 'empirical_tvar_95': empirical_tvar_95,
                 'gpd_tvar_95': tvar_estimates['tvar_95'],
-                'tvar_difference_pct': (tvar_estimates['tvar_95'] - empirical_tvar_95) / empirical_tvar_95 * 100
+                'tvar_difference_pct': (
+                    (tvar_estimates['tvar_95'] - empirical_tvar_95) / empirical_tvar_95 * 100
+                    if empirical_tvar_95 > 0 else 0.0
+                ),
             },
             'fit_quality': {
                 'method': self.gpd_fit.method,
@@ -456,20 +594,39 @@ class ExtremeValueAnalyzer:
 # HELPER FUNCTIONS
 # ============================================================================
 
-def analyze_tail_risk(losses: np.ndarray, threshold_percentile: float = 90.0) -> Dict:
+def analyze_tail_risk(losses: np.ndarray,
+                      threshold_percentile: Optional[float] = None,
+                      method: str = "penalized_mle") -> Dict:
     """
     Perform complete EVT tail risk analysis.
 
     Args:
         losses: Array of loss observations
-        threshold_percentile: Percentile for threshold selection
+        threshold_percentile: Optional percentile for threshold selection.
+            When None (default), uses automated goodness-of-fit & stability
+            threshold selection on positive losses ('mean_residual'). When
+            provided on zero-inflated annual losses, evaluates the percentile
+            on positive loss years so POT models the tail rather than the body.
+        method: GPD fitting method (default 'penalized_mle')
 
     Returns:
         Dictionary with comprehensive EVT analysis
     """
-    analyzer = ExtremeValueAnalyzer(losses)
-    threshold = analyzer.select_threshold(percentile=threshold_percentile)
-    analyzer.fit_gpd(threshold=threshold, method="mle")
+    arr = np.asarray(losses, dtype=float)
+    analyzer = ExtremeValueAnalyzer(arr)
+    pos = arr[arr > 0]
+    if threshold_percentile is None:
+        if pos.size >= 60:
+            threshold = analyzer.select_threshold(method="mean_residual")
+        else:
+            threshold = analyzer.select_threshold(method="percentile", percentile=90.0)
+    else:
+        frac_zero = float(np.mean(arr <= 0)) if arr.size else 0.0
+        if frac_zero >= 0.25 and pos.size >= 20:
+            threshold = float(np.percentile(pos, threshold_percentile))
+        else:
+            threshold = analyzer.select_threshold(method="percentile", percentile=threshold_percentile)
+    analyzer.fit_gpd(threshold=threshold, method=method)
 
     return analyzer.calculate_all_evt_metrics()
 
@@ -526,13 +683,13 @@ def _get_recommendation(shape: float) -> str:
 
 if __name__ == "__main__":
     # Demo with simulated catastrophe losses
-    np.random.seed(42)
+    rng = np.random.default_rng(42)
 
     # Simulate heavy-tailed losses (typical for CAT modeling)
-    from scipy.stats import lognorm, pareto
+    from scipy.stats import lognorm
 
     n_samples = 10000
-    base_losses = lognorm.rvs(s=2, scale=np.exp(14), size=n_samples)
+    base_losses = lognorm.rvs(s=2, scale=np.exp(14), size=n_samples, random_state=rng)
 
     print("=" * 70)
     print("Extreme Value Theory (EVT) Analysis Demo")

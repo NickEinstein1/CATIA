@@ -77,6 +77,26 @@ class CorrelationResult:
     samples: np.ndarray  # Correlated uniform samples
 
 
+def _lhs_uniform(n: int, dim: int, rng: np.random.Generator) -> np.ndarray:
+    """
+    Randomized Latin Hypercube uniforms in (eps, 1 - eps) with shape (n, dim).
+
+    Each column is an independently shuffled stratified sample over [0, 1],
+    giving exact Uniform(0, 1) marginals, independent columns, and dramatically
+    lower tail-quantile Monte Carlo variance (McKay, Beckman & Conover 1979).
+    """
+    eps = np.finfo(float).eps
+    if n <= 1:
+        return np.clip(rng.random((n, dim)), eps, 1.0 - eps)
+    base = np.arange(n, dtype=float)
+    out = np.empty((n, dim), dtype=float)
+    for j in range(dim):
+        col = (base + rng.random(n)) / n
+        rng.shuffle(col)
+        out[:, j] = col
+    return np.clip(out, eps, 1.0 - eps)
+
+
 class CopulaBase:
     """Base class for copula implementations."""
     
@@ -138,7 +158,7 @@ class GaussianCopula(CopulaBase):
             Array of shape (n, dim) with uniform marginals
         """
         rng = np.random.default_rng(random_state)
-        z = rng.standard_normal((n, self.dim))
+        z = stats.norm.ppf(_lhs_uniform(n, self.dim, rng))
         correlated_z = z @ self.cholesky.T
         # Transform to uniform using normal CDF
         u = stats.norm.cdf(correlated_z)
@@ -180,15 +200,14 @@ class TCopula(CopulaBase):
         logger.info(f"TCopula initialized: dim={self.dim}, df={df}")
 
     def sample(self, n: int, random_state: Optional[int] = None) -> np.ndarray:
-        """Generate samples from t-copula."""
+        """Generate samples from t-copula (randomized LHS on normals and radial shock)."""
         rng = np.random.default_rng(random_state)
 
-        # Generate multivariate t
-        z = rng.standard_normal((n, self.dim))
+        # Generate multivariate t with stratified normal directions and chi-squared scale
+        z = stats.norm.ppf(_lhs_uniform(n, self.dim, rng))
         correlated_z = z @ self.cholesky.T
 
-        # Scale by chi-squared
-        s = rng.chisquare(self.df, n)
+        s = stats.chi2.ppf(_lhs_uniform(n, 1, rng)[:, 0], self.df)
         t_samples = correlated_z / np.sqrt(s / self.df)[:, np.newaxis]
 
         # Transform to uniform using t CDF
@@ -230,11 +249,10 @@ class ClaytonCopula(CopulaBase):
         logger.info(f"ClaytonCopula initialized: theta={theta}")
 
     def sample(self, n: int, random_state: Optional[int] = None) -> np.ndarray:
-        """Generate samples from Clayton copula (log-space conditional inverse)."""
+        """Generate samples from Clayton copula (log-space conditional inverse with LHS)."""
         rng = np.random.default_rng(random_state)
-        eps = np.finfo(float).eps
-        u1 = rng.uniform(eps, 1.0 - eps, n)
-        w = rng.uniform(eps, 1.0 - eps, n)
+        uw = _lhs_uniform(n, 2, rng)
+        u1, w = uw[:, 0], uw[:, 1]
 
         # u2 = ((w^(-theta/(1+theta)) - 1) * u1^(-theta) + 1)^(-1/theta) in log-space
         a = -(self.theta / (1.0 + self.theta)) * np.log(w)  # a > 0
@@ -281,13 +299,14 @@ class GumbelCopula(CopulaBase):
         """
         rng = np.random.default_rng(random_state)
         alpha = 1.0 / self.theta
-        e = rng.exponential(1.0, size=(n, self.dim))
+        e = -np.log(_lhs_uniform(n, self.dim, rng))
         if alpha >= 1.0 - 1e-12:
             return np.clip(np.exp(-e), 1e-15, 1.0 - 1e-15)
 
         eps = 1e-15
-        v = rng.uniform(eps, np.pi - eps, n)
-        w = rng.exponential(1.0, n)
+        vw = _lhs_uniform(n, 2, rng)
+        v = eps + (np.pi - 2.0 * eps) * vw[:, 0]
+        w = -np.log(vw[:, 1])
         alpha_log_s = (
             alpha * np.log(np.sin(alpha * v))
             - np.log(np.sin(v))
